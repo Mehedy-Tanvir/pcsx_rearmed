@@ -43,6 +43,7 @@ static Jit g_jit;
 #include "../psxcounters.h"
 #include "../gte.h"
 #include "emu_if.h" // emulator interface
+#include "ndrc_diag.h" // host pc -> guest address map for fault triage
 #include "linkage_offsets.h"
 #include "compiler_features.h"
 #include "arm_features.h"
@@ -83,22 +84,31 @@ static Jit g_jit;
     SysPrintf(__VA_ARGS__); \
 } while (0)
 
-// Safety net: setjmp/longjmp to catch abort() during block compilation
-// instead of crashing the process. When compilation fails, we fall back to
-// the interpreter for that block.
-static jmp_buf ndrc_compile_jmpbuf;
-static int ndrc_compile_jmp_active;
+// Safety net: longjmp out of a failing block compilation instead of calling
+// abort() and killing the process.
+//
+// The trap is *frame local*: the TLS slot holds a pointer to the jmp_buf of
+// the innermost active new_recompile_block() frame and is restored on every
+// exit path. An earlier revision kept a process-global flag plus a global
+// jmp_buf, which was a use-after-return landmine: the "already compiled" /
+// "bogus address" early returns never cleared the flag, so a later
+// ndrc_compile_abort() (reachable at runtime through the jump-link OOM path)
+// longjmp'd into a dead stack frame and re-entered arbitrary code -- the
+// "[anon:.bss] SIGSEGV" reported in production.
+//
+// Nothing outside block compilation may reach this: ndrc_add_jump_out() is
+// called from the runtime linker path and therefore reports failure instead
+// of aborting.
+static __thread jmp_buf *ndrc_compile_jmp;
 
-// Call this instead of abort() during block compilation. If a setjmp is
-// active, longjmp back to new_recompile_block which will return -1.
-// If no setjmp is active (e.g. during init), call real abort().
 #define ndrc_compile_abort() do { \
-  if (ndrc_compile_jmp_active) { \
+  jmp_buf *ndrc_jb_ = ndrc_compile_jmp; \
+  if (ndrc_jb_ != NULL) { \
     SysPrintf("ndrc: compile abort at %s:%d\n", __FILE__, __LINE__); \
-    longjmp(ndrc_compile_jmpbuf, 1); \
+    longjmp(*ndrc_jb_, 1); \
   } \
   abort(); \
-} while(0)
+} while (0)
 
 // from linkage_*
 extern int cycle_count; // ... until end of the timeslice, counts -N -> 0 (CCREG)
@@ -339,6 +349,7 @@ static struct compile_info
   static u_int stop_after_jal;
   static u_int ni_count;
   static u_int err_print_count;
+  static u_int jump_oom_warn;
   static u_int f1_hack;
   static u_int vsync_hack;
 #ifdef STAT_PRINT
@@ -1956,7 +1967,12 @@ void new_dynarec_invalidate_all_pages(void)
 
 // Add an entry to jump_out after making a link
 // stub should point to stub code by emit_extjump_stub()
-static void ndrc_add_jump_out(u_int vaddr, void *stub)
+//
+// Returns 0 when the record could not be allocated. This is reachable from
+// the *runtime* linker path (ndrc_patch_link below), so it must never abort,
+// and must never longjmp: the caller simply leaves the branch pointing at its
+// stub, which keeps resolving through the hash table on every execution.
+static int ndrc_add_jump_out(u_int vaddr, void *stub)
 {
   inv_debug("ndrc_add_jump_out: %p -> %x\n", stub, vaddr);
   u_int page = get_page(vaddr);
@@ -1966,38 +1982,50 @@ static void ndrc_add_jump_out(u_int vaddr, void *stub)
   check_extjump2(stub);
   ji = jumps[page];
   if (ji == NULL) {
-    ji = malloc(sizeof(*ji) + sizeof(ji->e[0]) * 16);
+    ji = malloc(sizeof(*ji) + sizeof(ji->e[0]) * 32);
     if (!ji)
       goto oom;
-    ji->alloc = 16;
+    ji->alloc = 32;
     ji->count = 0;
   }
   else if (ji->count >= ji->alloc) {
+    struct jump_info *grown =
+      realloc(ji, sizeof(*ji) + sizeof(ji->e[0]) * (ji->alloc + 16));
+    if (!grown)
+      goto oom; // ji is still owned by jumps[page] and stays valid
+    ji = grown;
     ji->alloc += 16;
-    ji = realloc(ji, sizeof(*ji) + sizeof(ji->e[0]) * ji->alloc);
-    if (!ji)
-      goto oom;
   }
   jumps[page] = ji;
   ji->e[ji->count].target_vaddr = vaddr;
   ji->e[ji->count].stub = stub;
   ji->count++;
-  return;
+  return 1;
 oom:
-  SysPrintf("ndrc jump OOM\n");
-  ndrc_compile_abort();
+  if (jump_oom_warn < 8) {
+    jump_oom_warn++;
+    SysPrintf("ndrc: jump list OOM, leaving link on its stub\n");
+  }
+  return 0;
 }
 
 void ndrc_patch_link(u_int vaddr, void *insn, void *stub, void *target)
 {
   void *insn_end = (char *)insn + 4;
 
+  // Record the link *before* patching it. If the record cannot be stored we
+  // must not create a direct jump: nothing would ever be able to invalidate
+  // it when the target block is recycled, which is precisely the stale-link
+  // corruption class that set_jump_target_far1() tries to contain. Leaving
+  // the branch on its stub is always correct, just slightly slower.
+  if (!ndrc_add_jump_out(vaddr, stub))
+    return;
+
   //start_tcache_write(insn, insn_end);
   mprotect_w_x(insn, insn_end, 0);
 
   assert(target != stub);
   set_jump_target_far1(insn, target);
-  ndrc_add_jump_out(vaddr, stub);
 
 #if defined(__aarch64__) || defined(NO_WRITE_EXEC)
   // arm64: no syscall concerns, dyna_linker lacks stale detection
@@ -6667,6 +6695,10 @@ void new_dynarec_clear_full(void)
   stat_clear(stat_blocks);
   stat_clear(stat_links);
 
+  // The host->guest map describes the code that was just thrown away; a full
+  // rebuild follows, so stale entries would only mislead a later crash report.
+  ndrc_diag_reset();
+
   if (ndrc_g.cycle_multiplier_old != Config.cycle_multiplier
       || ndrc_g.hacks_old != (ndrc_g.hacks | ndrc_g.hacks_pergame))
   {
@@ -6760,6 +6792,10 @@ void new_dynarec_init(void)
   #endif
 #endif
   out = ndrc->translation_cache;
+  // Publish the code-cache address range for fault triage. The range covers
+  // the translation cache *and* the far-call trampoline table that directly
+  // follows it, since a fault in either is reported as [anon:.bss].
+  ndrc_diag_set_tc_range(ndrc->translation_cache, sizeof(*ndrc));
   new_dynarec_clear_full();
   hash_table_ptr = hash_table;
 #ifdef HOST_IMM8
@@ -6780,6 +6816,7 @@ void new_dynarec_init(void)
 void new_dynarec_cleanup(void)
 {
   int n;
+  ndrc_diag_set_tc_range(NULL, 0);
 #ifdef BASE_ADDR_DYNAMIC
   #ifdef VITA
   // sceBlock is managed by retroarch's bootstrap code
@@ -9561,6 +9598,11 @@ static void block_info_finish(const struct compile_state *st,
   block->tc_offs = beginning - ndrc->translation_cache;
   block->tc_len = end - beginning;
 
+  // Diagnostics only: remember which guest address this host-code range came
+  // from, so a fault reported as "[anon:.bss] + 0x..." can be resolved back
+  // to a MIPS address. Two stores per compiled block, nothing per frame.
+  ndrc_diag_record_block(block->tc_offs, block->tc_len, block->start);
+
   jump_outs = get_jump_outs(block);
   for (i = j = 0; i < st->linkcount; i++)
     if (!st->link_addr[i].internal)
@@ -9590,15 +9632,21 @@ static int noinline new_recompile_block(u_int addr)
   u_int pagelimit = 0;
   u_int state_rflags = 0;
   int i;
+  volatile int ret = -1;
+  jmp_buf jb;
+  jmp_buf *volatile prev_jmp;
 
-  // Set up safety net: if any abort() is called during compilation
-  // (via ndrc_compile_abort), longjmp back here instead of crashing.
-  ndrc_compile_jmp_active = 1;
-  if (setjmp(ndrc_compile_jmpbuf) != 0) {
-    // Compilation failed (longjmp from ndrc_compile_abort).
-    // Return -1 to tell get_addr() to fall back to interpreter.
-    ndrc_compile_jmp_active = 0;
-    return -1;
+  // Install a frame-local trap for this compile. The trap is restored on
+  // every exit path (see "done:"), so a longjmp can never target a
+  // new_recompile_block() frame that has already returned, no matter how the
+  // function is left.
+  prev_jmp = ndrc_compile_jmp;
+  ndrc_compile_jmp = &jb;
+  if (setjmp(jb) != 0) {
+    // Compilation failed (ndrc_compile_abort). Nothing after this point has
+    // run, so unwind straight to the single exit with -1.
+    ret = -1;
+    goto done;
   }
 
   assem_debug("NOTCOMPILED: addr = %08x -> %p\n", addr, log_addr(out));
@@ -9608,7 +9656,7 @@ static int noinline new_recompile_block(u_int addr)
       SysPrintf_lim("game crash @%08x, ra=%08x\n", addr, psxRegs.GPR.n.ra);
       hack_addr = addr;
     }
-    return -1;
+    goto done;
   }
 
   // this is just for speculation
@@ -9637,7 +9685,8 @@ static int noinline new_recompile_block(u_int addr)
     block->jump_in[0].vaddr = st.start;
     block->jump_in[0].addr = beginning;
     block_info_finish(&st, block, beginning, out);
-    return 0;
+    ret = 0;
+    goto done;
   }
   else if (f1_hack && hack_addr == 0) {
     void *beginning = start_block(64*4);
@@ -9662,7 +9711,8 @@ static int noinline new_recompile_block(u_int addr)
     block->jump_in[0].addr = beginning;
     block_info_finish(&st, block, beginning, out);
     SysPrintf("F1 hack to   %08x\n", st.start);
-    return 0;
+    ret = 0;
+    goto done;
   }
 
   cycle_multiplier_active = get_cycle_multiplier();
@@ -9675,7 +9725,7 @@ static int noinline new_recompile_block(u_int addr)
       hack_addr = addr;
     }
     //abort();
-    return -1;
+    goto done;
   }
 
   /* Pass 1: disassemble */
@@ -9950,10 +10000,10 @@ static int noinline new_recompile_block(u_int addr)
       void *addr = check_addr(st.link_addr[i].target);
       emit_extjump_stub(st.link_addr[i].addr, st.link_addr[i].target);
       jump_out_count++;
-      if (addr) {
+      // Record before patching (see ndrc_patch_link). On allocation failure
+      // the branch stays on its stub, which is always correct.
+      if (addr && ndrc_add_jump_out(st.link_addr[i].target, stub))
         set_jump_target(st.link_addr[i].addr, addr);
-        ndrc_add_jump_out(st.link_addr[i].target, stub);
-      }
       else
         set_jump_target(st.link_addr[i].addr, stub);
     }
@@ -10024,9 +10074,24 @@ static int noinline new_recompile_block(u_int addr)
 #ifdef ASSEM_PRINT
   fflush(stdout);
 #endif
-  ndrc_compile_jmp_active = 0;
   stat_inc(stat_bc_direct);
-  return 0;
+  ret = 0;
+done:
+  // Restore the enclosing trap (NULL at top level) before leaving, so a
+  // stale jmp_buf can never outlive this frame.
+  ndrc_compile_jmp = prev_jmp;
+  return ret;
+}
+
+// Address range of the generated code, for the app-side fault guard.
+int new_dynarec_get_tc_range(void **base, unsigned long *size)
+{
+  size_t sz = 0;
+  int ok = ndrc_diag_get_tc_range(base, &sz);
+
+  if (size)
+    *size = (unsigned long)sz;
+  return ok;
 }
 
 // vim:shiftwidth=2:expandtab

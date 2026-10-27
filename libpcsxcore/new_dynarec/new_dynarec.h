@@ -33,6 +33,11 @@ extern struct ndrc_globals ndrc_g;
 void new_dynarec_init(void);
 void new_dynarec_cleanup(void);
 void new_dynarec_clear_full(void);
+/* Address range of the generated-code buffer (translation cache plus the
+ * far-call trampoline table). Used by the app-side fault guard to decide
+ * whether a fault happened in generated code. Reports 0 when the dynarec is
+ * not initialised. */
+int  new_dynarec_get_tc_range(void **base, unsigned long *size);
 int  new_dynarec_save_blocks(void *save, int size);
 void new_dynarec_load_blocks(const void *save, int size);
 void new_dynarec_print_stats(void);

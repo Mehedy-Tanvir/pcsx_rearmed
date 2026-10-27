@@ -637,6 +637,12 @@ void new_dyna_pcsx_mem_isolate(int enable) {}
 void new_dyna_pcsx_mem_shutdown(void) {}
 int  new_dynarec_save_blocks(void *save, int size) { return 0; }
 void new_dynarec_load_blocks(const void *save, int size) {}
+// Non-ARM builds have no ari64 code cache, so the fault guard never arms.
+int  new_dynarec_get_tc_range(void **base, unsigned long *size)
+{
+	(void)base; (void)size;
+	return 0;
+}
 
 #endif // DRC_DISABLE
 
