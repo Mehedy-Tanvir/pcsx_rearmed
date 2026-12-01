@@ -1,3 +1,6 @@
+#ifndef PCSX_NEW_DYNAREC_H
+#define PCSX_NEW_DYNAREC_H
+
 #define NEW_DYNAREC 1
 
 #define MAXBLOCK 2048 // in mips instructions
@@ -63,3 +66,5 @@ void *ndrc_get_addr_ht_param(struct ht_entry *ht, unsigned int vaddr,
 	enum ndrc_compile_mode compile_mode);
 
 extern unsigned int ndrc_smrv_regs[32];
+
+#endif /* PCSX_NEW_DYNAREC_H */
