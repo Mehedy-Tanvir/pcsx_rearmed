@@ -38,6 +38,7 @@ void new_dynarec_clear_full(void);
  * whether a fault happened in generated code. Reports 0 when the dynarec is
  * not initialised. */
 int  new_dynarec_get_tc_range(void **base, unsigned long *size);
+int  new_dynarec_is_tc_addr(const void *addr, unsigned long size);
 int  new_dynarec_save_blocks(void *save, int size);
 void new_dynarec_load_blocks(const void *save, int size);
 void new_dynarec_print_stats(void);

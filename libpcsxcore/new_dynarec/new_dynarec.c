@@ -10094,4 +10094,18 @@ int new_dynarec_get_tc_range(void **base, unsigned long *size)
   return ok;
 }
 
+/* Patch sites are normally emitted into the translation cache. A stale
+ * linker record must be rejected before the assembler reads or writes it. */
+int new_dynarec_is_tc_addr(const void *addr, unsigned long size)
+{
+  uintptr_t base, p, end;
+
+  if (!ndrc || !addr || size == 0)
+    return 0;
+  base = (uintptr_t)ndrc->translation_cache;
+  p = (uintptr_t)addr;
+  end = base + sizeof(ndrc->translation_cache);
+  return p >= base && p <= end && size <= end - p;
+}
+
 // vim:shiftwidth=2:expandtab

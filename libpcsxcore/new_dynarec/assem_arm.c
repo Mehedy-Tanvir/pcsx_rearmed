@@ -27,6 +27,7 @@
 #include "../gte_neon.h"
 #include "pcnt.h"
 #include "arm_features.h"
+#include "new_dynarec.h"
 
 #ifdef TC_WRITE_OFFSET
 #error "not implemented"
@@ -109,17 +110,32 @@ const void *invalidate_addr_reg[16] = {
 
 static void set_jump_target_far1(u_int *insn, void *target)
 {
-  u_int ni = *insn & 0xff000000;
+  u_int old_insn, ni;
+
+  // Link records can outlive a translation-cache page during invalidation or
+  // state restore. Validate the site before dereferencing it, then verify it
+  // still contains an ARM branch before changing the immediate field.
+  if (!new_dynarec_is_tc_addr(insn, sizeof(*insn)) || ((uintptr_t)insn & 3))
+    return;
+  old_insn = *insn;
+  ni = old_insn & 0xff000000;
   ni |= (((u_int)target - (u_int)insn - 8u) << 6) >> 8;
-  assert((ni & 0x0e000000) == 0x0a000000);
+  assert((old_insn & 0x0e000000) == 0x0a000000);
+  if ((old_insn & 0x0e000000) != 0x0a000000)
+    return;
   *insn = ni;
 }
 
 static void set_jump_target(void *addr, void *target_)
 {
   const u_int target = (u_int)target_;
-  const u_char *ptr = addr;
-  u_int *ptr2 = (u_int *)ptr;
+  const u_char *ptr;
+  u_int *ptr2;
+
+  if (!new_dynarec_is_tc_addr(addr, sizeof(*ptr2)) || ((uintptr_t)addr & 3))
+    return;
+  ptr = addr;
+  ptr2 = (u_int *)ptr;
   if(ptr[3]==0xe2) {
     assert((target-(u_int)ptr2-8)<1024);
     assert(((uintptr_t)addr&3)==0);
